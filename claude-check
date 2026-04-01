@@ -1,0 +1,123 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+FAIL=0
+PROXY_URL="${CLAUDE_CHECK_PROXY_URL:-http://127.0.0.1:7890}"
+CONTROLLER_URL="${CLAUDE_CHECK_CONTROLLER_URL:-http://127.0.0.1:9090}"
+EXPECTED_COUNTRY="${CLAUDE_EXPECT_COUNTRY:-JP}"
+
+controller_ok=0
+
+get_json_field() {
+  local json_input="$1"
+  local ruby_expr="$2"
+  printf '%s' "$json_input" | ruby -rjson -e "j = JSON.parse(STDIN.read); ${ruby_expr}" 2>/dev/null
+}
+
+echo "== 1) 代理端口 =="
+if nc -z 127.0.0.1 7890; then
+  echo "OK: 127.0.0.1:7890 可达"
+else
+  echo "FAIL: 代理端口不可达"
+  FAIL=1
+fi
+
+echo "== 2) 代理出口 =="
+EXIT_IP="$(curl -sS --max-time 8 --proxy "$PROXY_URL" https://api.ipify.org | tr -d '\r' || true)"
+COUNTRY="$(curl -sS --max-time 8 --proxy "$PROXY_URL" https://ipinfo.io/country | tr -d '\r' || true)"
+if [[ -n "$COUNTRY" && -n "$EXIT_IP" ]]; then
+  if [[ "$COUNTRY" == "$EXPECTED_COUNTRY" ]]; then
+    echo "OK: 出口国家 $COUNTRY, 出口 IP $EXIT_IP"
+  else
+    echo "FAIL: 出口国家为 $COUNTRY, 期望为 $EXPECTED_COUNTRY, 出口 IP $EXIT_IP"
+    FAIL=1
+  fi
+else
+  echo "FAIL: 无法通过代理获取出口信息"
+  FAIL=1
+fi
+
+echo "== 3) Clash Claude 组检查 =="
+if curl -fsS --max-time 3 "$CONTROLLER_URL/version" >/dev/null 2>&1; then
+  controller_ok=1
+  PROXY_JSON="$(curl -fsS --max-time 3 "$CONTROLLER_URL/proxies/Claude" || true)"
+  if [[ -z "$PROXY_JSON" ]]; then
+    echo "FAIL: 无法读取 Claude 策略组"
+    FAIL=1
+  else
+    CURRENT_PROXY="$(get_json_field "$PROXY_JSON" 'puts(j["now"] || "")')"
+    if [[ -z "$CURRENT_PROXY" ]]; then
+      echo "FAIL: Claude 策略组未选择节点"
+      FAIL=1
+    elif [[ "$CURRENT_PROXY" == "DIRECT" ]]; then
+      echo "FAIL: Claude 策略组当前为 DIRECT"
+      FAIL=1
+    else
+      echo "OK: Claude 策略组当前节点: $CURRENT_PROXY"
+    fi
+  fi
+else
+  echo "WARN: 无法连接 Clash 控制器 ${CONTROLLER_URL}，跳过策略组检查"
+fi
+
+echo "== 4) Claude/Cowork 直连检查 =="
+ALL_CONN="$(lsof -nP -iTCP -sTCP:ESTABLISHED 2>/dev/null | tail -n +2 | rg -i 'claude|anthropic|node' || true)"
+if [[ -z "$ALL_CONN" ]]; then
+  echo "FAIL: 未检测到 claude/desktop/node 已建立连接（先运行 Claude 或 Cowork 再重试）"
+  FAIL=1
+else
+  SUSPECT="$(printf '%s\n' "$ALL_CONN" | rg -v '198\.18\.|127\.0\.0\.1|::1' || true)"
+  if [[ -z "$SUSPECT" ]]; then
+    echo "OK: 未发现直连公网"
+  else
+    echo "FAIL: 发现疑似直连："
+    printf '%s\n' "$SUSPECT"
+    FAIL=1
+  fi
+fi
+
+echo "== 5) Claude 活跃连接检查 =="
+if [[ "$controller_ok" -eq 1 ]]; then
+  CONNECTIONS_JSON="$(curl -fsS --max-time 3 "$CONTROLLER_URL/connections" || true)"
+  if [[ -z "$CONNECTIONS_JSON" ]]; then
+    echo "WARN: 无法读取 Clash 活跃连接"
+  else
+    CLAUDE_CONN="$(get_json_field "$CONNECTIONS_JSON" '
+hits = (j["connections"] || []).select do |c|
+  host = c.dig("metadata", "host").to_s.downcase
+  host.include?("anthropic") || host.include?("claude.ai") || host.include?("claudeusercontent")
+end
+if hits.empty?
+  puts ""
+else
+  hits.each do |c|
+    host = c.dig("metadata", "host") || c.dig("metadata", "destinationIP") || "-"
+    chains = Array(c["chains"]).join(" -> ")
+    rule = c["rule"] || "-"
+    puts "#{host}\t#{chains}\t#{rule}"
+  end
+end
+')"
+    if [[ -z "$CLAUDE_CONN" ]]; then
+      echo "INFO: 当前未捕获到 anthropic/claude 活跃连接（发一条消息后再查更准确）"
+    else
+      echo "INFO: 已捕获到 anthropic/claude 活跃连接:"
+      printf '%s\n' "$CLAUDE_CONN"
+      DIRECT_HIT="$(printf '%s\n' "$CLAUDE_CONN" | rg $'\tDIRECT(\t|$)|-> DIRECT(\t|$)' || true)"
+      if [[ -n "$DIRECT_HIT" ]]; then
+        echo "FAIL: 检测到 Claude 活跃连接经过 DIRECT"
+        FAIL=1
+      fi
+    fi
+  fi
+else
+  echo "INFO: Clash 控制器不可用，跳过活跃连接检查"
+fi
+
+if [[ "$FAIL" -eq 0 ]]; then
+  echo "✅ 巡检通过"
+else
+  echo "❌ 巡检失败"
+fi
+
+exit "$FAIL"
